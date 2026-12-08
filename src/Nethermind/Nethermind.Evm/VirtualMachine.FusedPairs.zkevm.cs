@@ -166,7 +166,7 @@ public unsafe partial class VirtualMachine<TGasPolicy>
         {
             if (handlers[(int)Instruction.PUSH1] == Push1Step.Handler)
             {
-                nint byFollower = Entry(&ExecutePush1ByFollower) | ResolvedTag;
+                nint byFollower = Push1Entry(Entry(&ExecutePush1ByFollower), Entry(&ExecuteResolving<Push1Resolver>));
                 for (int immediate = 0; immediate <= byte.MaxValue; immediate++)
                     SetEntry(paired, FollowerHandlersLength + ((int)Instruction.PUSH1 | immediate << 8), byFollower);
 
@@ -210,7 +210,7 @@ public unsafe partial class VirtualMachine<TGasPolicy>
                 if (handlers[(int)Instruction.SHL] == ShiftLeftStep.Handler &&
                     handlers[(int)Instruction.SUB] == BinaryStep<SubtractOperation>.Handler &&
                     handlers[(int)Instruction.AND] == BinaryStep<AndOperation>.Handler)
-                    SetEntry(paired, FollowerHandlersLength + ((int)Instruction.PUSH1 | 1 << 8), Entry(&ExecutePush1OneByFollower) | ResolvedTag);
+                    SetEntry(paired, FollowerHandlersLength + ((int)Instruction.PUSH1 | 1 << 8), Push1Entry(Entry(&ExecutePush1OneByFollower), Entry(&ExecuteResolving<Push1OneResolver>)));
             }
 
             FuseOnesMask<EvmInstructions.Op4>(handlers, paired, Instruction.PUSH4);
@@ -868,7 +868,9 @@ public unsafe partial class VirtualMachine<TGasPolicy>
             ref byte code,
             ref byte sp)
         {
-            nint next = ResolveHandler(state.PairedHandlers, ref ip);
+            nint next = HandlerAt(state.PairedHandlers, PairAt(ref ip));
+            if ((next & ResolvedTag) != 0)
+                return TailDispatch(ref stack, gas, ref state, ref ip, head, handlers, ref code, ref sp, next & ~ResolvedTag);
             *HandlerSlot(handlers, ref ip) = next;
             return TailDispatch(ref stack, gas, ref state, ref ip, head, handlers, ref code, ref sp, next);
         }
@@ -886,18 +888,25 @@ public unsafe partial class VirtualMachine<TGasPolicy>
             ref byte code,
             ref byte sp)
         {
-            nint next = ResolveHandler(state.PairedHandlers, ref ip);
+            nint next = HandlerAt(state.PairedHandlers, PairAt(ref ip)) & ~ResolvedTag;
             return TailDispatch(ref stack, gas, ref state, ref ip, head, handlers, ref code, ref sp, next);
         }
 
         /// <summary>
-        /// Set in the paired table, where the chain carries the handler cache, on the entries whose handler
-        /// <see cref="ResolveHandler"/> replaces with one for the code bytes after the opcode.
+        /// Set in the paired table, where the chain carries the handler cache, on the entries of the opcodes whose handler
+        /// depends on the code bytes after them: such an entry holds, without the tag, the <see cref="ExecuteResolving{TResolver}"/>
+        /// that picks the handler for those bytes.
         /// </summary>
-        /// <remarks>Handlers are 4-byte aligned, so the bit is free, and one test spares every other entry the handler tests.</remarks>
+        /// <remarks>
+        /// Handlers are 4-byte aligned, so the bit is free, and one test spares every other entry the handler tests. A miss on
+        /// a tagged entry goes straight on to its resolver, with no test of the opcode to find what to resolve.
+        /// </remarks>
         private static nint ResolvedTag => CachesHandlers ? 1 : 0;
 
-        /// <summary><paramref name="handlers"/> with the entries tagged (see <see cref="ResolvedTag"/>) whose handlers depend on the bytes after the opcode.</summary>
+        /// <summary>
+        /// <paramref name="handlers"/> with the entries tagged (see <see cref="ResolvedTag"/>) whose handlers depend on the
+        /// bytes after the opcode, each in place of its resolver.
+        /// </summary>
         internal static nint[] TagResolved(ReadOnlySpan<nint> handlers)
         {
             nint[] tagged = handlers.ToArray();
@@ -907,84 +916,125 @@ public unsafe partial class VirtualMachine<TGasPolicy>
             TagResolved<GreaterThanCondition>(tagged, Instruction.GT);
             TagResolved<SignedLessThanCondition>(tagged, Instruction.SLT);
             TagResolved<SignedGreaterThanCondition>(tagged, Instruction.SGT);
-            TagResolved(tagged, Instruction.PUSH2, Entry(&ExecutePush2<TestedShape>));
-            TagResolved(tagged, Instruction.DUP1, Entry(&ExecuteDup1<TestedShape>));
-            TagResolved(tagged, Instruction.POP, Entry(&ExecutePop<TestedShape>));
+            TagResolved(tagged, Instruction.PUSH2, Entry(&ExecutePush2<TestedShape>), Entry(&ExecuteResolving<Push2Resolver>));
+            TagResolved(tagged, Instruction.DUP1, Entry(&ExecuteDup1<TestedShape>), Entry(&ExecuteResolving<Dup1Resolver>));
+            TagResolved(tagged, Instruction.POP, Entry(&ExecutePop<TestedShape>), Entry(&ExecuteResolving<PopResolver>));
             return tagged;
         }
 
-        private static void TagResolved(nint[] tagged, Instruction opcode, nint tested)
+        private static void TagResolved(nint[] tagged, Instruction opcode, nint tested, nint resolving)
         {
             if (tagged[(int)opcode] == tested)
-                tagged[(int)opcode] |= ResolvedTag;
+                tagged[(int)opcode] = resolving | ResolvedTag;
         }
 
         private static void TagResolved<TCondition>(nint[] tagged, Instruction comparison) where TCondition : struct, IStackCondition =>
-            TagResolved(tagged, comparison, Entry(&ExecuteCondition<TCondition, TestedShape>));
+            TagResolved(tagged, comparison, Entry(&ExecuteCondition<TCondition, TestedShape>), Entry(&ExecuteResolving<ConditionResolver<TCondition>>));
 
-        /// <summary>The handler that <paramref name="table"/> leads to for the instruction at <paramref name="ip"/>.</summary>
-        /// <remarks>
-        /// Past the handlers that run nothing and only pick the next one from the bytes after a PUSH1, and with the
-        /// variant of a handler for the bytes that follow its opcode, which are the same each time the code reaches the
-        /// instruction.
-        /// </remarks>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static nint ResolveHandler(nint* table, ref byte ip)
+        /// <summary>The entry of a PUSH1 in the paired table, for <paramref name="byFollower"/>, the handler that picks its pair by the opcode after it.</summary>
+        /// <remarks>Where the chain carries the cache, the entry is the tagged resolver that caches the pair instead.</remarks>
+        private static nint Push1Entry(nint byFollower, nint resolving) => CachesHandlers ? resolving | ResolvedTag : byFollower;
+
+        /// <summary>Picks the handler for the instruction at an address from the code bytes there.</summary>
+        internal interface IHandlerResolver
         {
-            nint handler = HandlerAt(table, PairAt(ref ip));
-            return (handler & ResolvedTag) == 0 ? handler : ResolveTagged(handler & ~ResolvedTag, table, ref ip);
+            /// <summary>The handler for the instruction at <paramref name="ip"/>, which <paramref name="table"/>, the paired table, leads to.</summary>
+            static abstract nint Resolve(nint* table, ref byte ip);
         }
 
-        /// <summary><see cref="ResolveHandler"/> for an entry <see cref="TagResolved(ReadOnlySpan{nint})"/> tagged, without its tag.</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static nint ResolveTagged(nint handler, nint* table, ref byte ip)
+        /// <summary>
+        /// Picks the handler for the instruction at <paramref name="ip"/> with <typeparamref name="TResolver"/>, caches it where
+        /// the chain may write its cache, and goes on to it.
+        /// </summary>
+        /// <remarks>
+        /// Entered from a miss on an entry <see cref="ResolvedTag"/> tags, as the variant of a handler for the bytes that follow
+        /// its opcode, which are the same each time the code reaches the instruction.
+        /// </remarks>
+        [SkipLocalsInit]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static EvmExceptionType ExecuteResolving<TResolver>(
+            ref EvmStack stack,
+            nuint gas,
+            ref DispatchState state,
+            ref byte ip,
+            nint head,
+            nint* handlers,
+            ref byte code,
+            ref byte sp)
+            where TResolver : struct, IHandlerResolver
         {
-            switch ((Instruction)ip)
-            {
-                case Instruction.PUSH1:
-                    byte following = Unsafe.Add(ref ip, 2);
-                    if (handler == Entry(&ExecutePush1OneByFollower) && following == (byte)Instruction.PUSH1 && Unsafe.Add(ref ip, 3) == 1 &&
-                        Unsafe.Add(ref ip, 4) == (byte)Instruction.PUSH1 && Unsafe.Add(ref ip, 6) == (byte)Instruction.SHL &&
-                        Unsafe.Add(ref ip, 7) == (byte)Instruction.SUB)
-                    {
-                        return Unsafe.Add(ref ip, 8) == (byte)Instruction.AND
-                            ? Entry(&ExecutePush1OneMask<AndShape>)
-                            : Entry(&ExecutePush1OneMask<NoFusionShape>);
-                    }
+            nint next = TResolver.Resolve(state.PairedHandlers, ref ip);
+            if (state.HandlerCacheWritable)
+                *HandlerSlot(handlers, ref ip) = next;
+            return TailDispatch(ref stack, gas, ref state, ref ip, head, handlers, ref code, ref sp, next);
+        }
 
-                    return FollowerHandlerAt(table, following);
-                case Instruction.DUP1:
-                    if (Unsafe.Add(ref ip, 1) != (byte)Instruction.PUSH4 || Unsafe.Add(ref ip, 6) != (byte)Instruction.EQ)
-                        return Entry(&ExecuteDup1<NoFusionShape>);
-                    // Without the branch the selector's handler runs DUP1 alone.
-                    return Unsafe.Add(ref ip, 7) == (byte)Instruction.PUSH2 && Unsafe.Add(ref ip, 10) == (byte)Instruction.JUMPI
-                        ? Entry(&ExecuteDup1Selector<Push2JumpIShape>)
-                        : Entry(&ExecuteDup1<NoFusionShape>);
-                case Instruction.POP:
-                    return Unsafe.Add(ref ip, 1) == (byte)Instruction.POP ? Entry(&ExecutePop<PopShape>) : Entry(&ExecutePop<NoFusionShape>);
-                case Instruction.PUSH2:
-                    byte branch = Unsafe.Add(ref ip, 3);
-                    return branch == (byte)Instruction.JUMP ? Entry(&ExecutePush2<JumpShape>)
-                        : branch == (byte)Instruction.JUMPI ? Entry(&ExecutePush2<JumpIShape>)
-                        : branch == (byte)Instruction.POP ? Entry(&ExecutePush2<PopShape>)
-                        : branch == (byte)Instruction.GAS && Unsafe.Add(ref ip, 4) == (byte)Instruction.LT && Unsafe.Add(ref ip, 5) == (byte)Instruction.PUSH1 &&
-                            Unsafe.Add(ref ip, 7) == (byte)Instruction.JUMPI ? Entry(&ExecutePush2<GasTestShape>)
-                        : Entry(&ExecutePush2<NoFusionShape>);
-                case Instruction.ISZERO:
-                    return ConditionHandler<IsZeroCondition>(ref ip);
-                case Instruction.EQ:
-                    return ConditionHandler<EqualCondition>(ref ip);
-                case Instruction.LT:
-                    return ConditionHandler<LessThanCondition>(ref ip);
-                case Instruction.GT:
-                    return ConditionHandler<GreaterThanCondition>(ref ip);
-                case Instruction.SLT:
-                    return ConditionHandler<SignedLessThanCondition>(ref ip);
-                case Instruction.SGT:
-                    return ConditionHandler<SignedGreaterThanCondition>(ref ip);
-                default:
-                    return handler;
+        /// <summary>A PUSH1 runs as the pair it makes with the opcode after its immediate.</summary>
+        private readonly struct Push1Resolver : IHandlerResolver
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static nint Resolve(nint* table, ref byte ip) => FollowerHandlerAt(table, Unsafe.Add(ref ip, 2));
+        }
+
+        /// <summary>A PUSH1 of 1 runs as the mask of the low n bits it starts, or as <see cref="Push1Resolver"/> has it.</summary>
+        private readonly struct Push1OneResolver : IHandlerResolver
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static nint Resolve(nint* table, ref byte ip)
+            {
+                byte following = Unsafe.Add(ref ip, 2);
+                if (following == (byte)Instruction.PUSH1 && Unsafe.Add(ref ip, 3) == 1 && Unsafe.Add(ref ip, 4) == (byte)Instruction.PUSH1 &&
+                    Unsafe.Add(ref ip, 6) == (byte)Instruction.SHL && Unsafe.Add(ref ip, 7) == (byte)Instruction.SUB)
+                {
+                    return Unsafe.Add(ref ip, 8) == (byte)Instruction.AND
+                        ? Entry(&ExecutePush1OneMask<AndShape>)
+                        : Entry(&ExecutePush1OneMask<NoFusionShape>);
+                }
+
+                return FollowerHandlerAt(table, following);
             }
+        }
+
+        private readonly struct Dup1Resolver : IHandlerResolver
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static nint Resolve(nint* table, ref byte ip)
+            {
+                if (Unsafe.Add(ref ip, 1) != (byte)Instruction.PUSH4 || Unsafe.Add(ref ip, 6) != (byte)Instruction.EQ)
+                    return Entry(&ExecuteDup1<NoFusionShape>);
+                // Without the branch the selector's handler runs DUP1 alone.
+                return Unsafe.Add(ref ip, 7) == (byte)Instruction.PUSH2 && Unsafe.Add(ref ip, 10) == (byte)Instruction.JUMPI
+                    ? Entry(&ExecuteDup1Selector<Push2JumpIShape>)
+                    : Entry(&ExecuteDup1<NoFusionShape>);
+            }
+        }
+
+        private readonly struct PopResolver : IHandlerResolver
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static nint Resolve(nint* table, ref byte ip) =>
+                Unsafe.Add(ref ip, 1) == (byte)Instruction.POP ? Entry(&ExecutePop<PopShape>) : Entry(&ExecutePop<NoFusionShape>);
+        }
+
+        private readonly struct Push2Resolver : IHandlerResolver
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static nint Resolve(nint* table, ref byte ip)
+            {
+                byte branch = Unsafe.Add(ref ip, 3);
+                return branch == (byte)Instruction.JUMP ? Entry(&ExecutePush2<JumpShape>)
+                    : branch == (byte)Instruction.JUMPI ? Entry(&ExecutePush2<JumpIShape>)
+                    : branch == (byte)Instruction.POP ? Entry(&ExecutePush2<PopShape>)
+                    : branch == (byte)Instruction.GAS && Unsafe.Add(ref ip, 4) == (byte)Instruction.LT && Unsafe.Add(ref ip, 5) == (byte)Instruction.PUSH1 &&
+                        Unsafe.Add(ref ip, 7) == (byte)Instruction.JUMPI ? Entry(&ExecutePush2<GasTestShape>)
+                    : Entry(&ExecutePush2<NoFusionShape>);
+            }
+        }
+
+        private readonly struct ConditionResolver<TCondition> : IHandlerResolver where TCondition : struct, IStackCondition
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static nint Resolve(nint* table, ref byte ip) => ConditionHandler<TCondition>(ref ip);
         }
 
         /// <summary>PUSH1, which goes on to the entry ahead of the pairs for the opcode after it: a fused pair, or <see cref="ExecutePush1"/>.</summary>
@@ -1388,7 +1438,10 @@ public unsafe partial class VirtualMachine<TGasPolicy>
                 SetWord(ref Unsafe.Add(ref end, source), pushed);
             }
 
-            /// <remarks>On Airbender the slot above the top, which every stack has, is the exchange's scratch word.</remarks>
+            /// <remarks>
+            /// On Airbender and ZisK the slot above the top, which every stack has, is the exchange's scratch word: there a
+            /// word copy is a single instruction, against the eight loads and stores of a swap one limb pair at a time.
+            /// </remarks>
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public static void Apply(ref ulong end, ref byte opcode)
             {
@@ -1398,6 +1451,14 @@ public unsafe partial class VirtualMachine<TGasPolicy>
                         Unsafe.AsPointer(ref Unsafe.Add(ref end, -LimbsPerWord)),
                         Unsafe.AsPointer(ref Unsafe.Add(ref end, -(TOpCount.Count + 1) * LimbsPerWord)),
                         Unsafe.AsPointer(ref end));
+                    return;
+                }
+
+                if (ZiskFlag.IsActive)
+                {
+                    CopyWord(ref Unsafe.Add(ref end, -LimbsPerWord), ref end);
+                    CopyWord(ref Unsafe.Add(ref end, -(TOpCount.Count + 1) * LimbsPerWord), ref Unsafe.Add(ref end, -LimbsPerWord));
+                    CopyWord(ref end, ref Unsafe.Add(ref end, -(TOpCount.Count + 1) * LimbsPerWord));
                     return;
                 }
 

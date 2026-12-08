@@ -410,7 +410,7 @@ public unsafe partial class VirtualMachine<TGasPolicy>
         /// dispatch is one load where the table takes two byte reads to form its index. The chain carries the cache's
         /// address less four times the code's (see <see cref="HandlerCacheBias"/>), so a slot is the instruction's
         /// address scaled and added to it. The cache also goes past the handlers that only pick the next one from the
-        /// bytes after a PUSH1 (see <see cref="ResolveHandler"/>). Only where references never move: neither Airbender's
+        /// bytes after a PUSH1 (see <see cref="ResolvedTag"/>). Only where references never move: neither Airbender's
         /// collector nor ZisK's runs. On ZisK a narrow load costs its proof several times an aligned word, so the cached
         /// word also spares each dispatch its unaligned two-byte read.
         /// </remarks>
@@ -804,7 +804,7 @@ public unsafe partial class VirtualMachine<TGasPolicy>
         /// <summary>What a handler knows of the code bytes after its opcode, which decide what it fuses.</summary>
         /// <remarks>
         /// <see cref="TestedShape"/> tests the bytes each time it runs; any other shape is the outcome of those tests.
-        /// Where the chain carries the handler cache, <see cref="ResolveHandler"/> tests them once for each position of
+        /// Where the chain carries the handler cache, <see cref="ExecuteResolving{TResolver}"/> tests them once for each position of
         /// the code and caches the variant for the shape it finds. A variant for another shape is entered only from the cache.
         /// </remarks>
         internal interface ICodeShape

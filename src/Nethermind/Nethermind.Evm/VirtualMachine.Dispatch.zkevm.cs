@@ -225,7 +225,7 @@ public unsafe partial class VirtualMachine<TGasPolicy>
                 Memory = ref VmState.Memory
             };
 
-            // The cache resolves the entries the paired table tags (see RawCalliHelper.ResolveHandler).
+            // The cache resolves the entries the paired table tags (see RawCalliHelper.ResolvedTag).
             nint first = RawCalliHelper.CachesHandlers
                 ? RawCalliHelper.FirstHandler(carried, ref Unsafe.Add(ref stack.Code, programCounter), uncached)
                 : CompactsHandlers
