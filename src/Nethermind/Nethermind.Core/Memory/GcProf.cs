@@ -123,7 +123,7 @@ public static partial class GcProf
     /// the post-block collection and adopted by the next payload; recommit: enter and end a region after every post-block
     /// collection; small: a 128 MB budget (96 MB SOH + 32 MB LOH) instead of 576 MB.</remarks>
     public static readonly string Mode = Environment.GetEnvironmentVariable("GCPROF_MODE") is { Length: > 0 } mode ? mode : DefaultMode;
-    private const string DefaultMode = "on";
+    private const string DefaultMode = "skip";
     public static readonly bool SkipEntry = IsMode("skip");
     public static readonly bool Prearm = IsMode("prearm");
     public static readonly bool RecommitAlways = IsMode("recommit");
