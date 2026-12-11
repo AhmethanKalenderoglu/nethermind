@@ -258,7 +258,7 @@ internal sealed class HttpJsonRpcResponseSink(
 
     private void ReportSingle(RpcReport report)
     {
-        if (report.Method is { } method && method.StartsWith("engine_newPayload", StringComparison.Ordinal)) Nethermind.Core.Memory.GcProf.OnNewPayloadWritten();
+        if (report.Method is { } method && method.StartsWith("engine_newPayload", System.StringComparison.Ordinal)) Nethermind.Core.Memory.GcProf.OnNewPayloadWritten();
         if (!_reportCalls)
         {
             return;
