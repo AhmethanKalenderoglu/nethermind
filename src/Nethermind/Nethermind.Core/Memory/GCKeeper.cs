@@ -34,6 +34,8 @@ public class GCKeeper : IDisposable
     private TaskCompletionSource? _entriesDrained;
     // Held across a payload's region entry, and across the re-commit's entry and end, so the two never overlap.
     private readonly Lock _runtimeLock = new();
+    // bench(gcprof-prearm): a region entered in idle after the post-block collection, for the next payload to adopt.
+    private bool _prearmed;
 
     public GCKeeper(IGCStrategy gcStrategy, ILogManager logManager)
         : this(gcStrategy, logManager, GcRegionRuntime.Instance) { }
@@ -54,13 +56,30 @@ public class GCKeeper : IDisposable
     public void Dispose()
     {
         NoGCRegion? region;
+        bool prearmed;
         lock (_lock)
         {
             _disposed = true;
             _pendingGcCts?.Cancel();
             region = _region;
+            prearmed = _prearmed;
+            _prearmed = false;
         }
         region?.ForceRelease();
+        if (prearmed) EndPrearmed();
+    }
+
+    /// <summary>bench(gcprof-prearm): ends a pre-armed region no payload adopted.</summary>
+    private void EndPrearmed()
+    {
+        try
+        {
+            if (_runtime.IsActive) _runtime.End();
+        }
+        catch (InvalidOperationException e)
+        {
+            if (_logger.IsDebug) _logger.Debug($"Pre-armed no-GC region already ended: {e.Message}");
+        }
     }
 
     /// <summary>Stops the keeper and waits for queued region entry and collection to finish.</summary>
@@ -109,6 +128,12 @@ public class GCKeeper : IDisposable
                 return region;
             }
             Interlocked.Increment(ref _payloadsSinceDecommit);
+            if (GcProf.SkipEntry)
+            {
+                // bench(gcprof-skip): no runtime entry; the payload keeps its scheduler pause and its post-block collection.
+                GcProf.MarkSkipped();
+                return region;
+            }
             if (_region is not null)
             {
                 // A payload that starts while the previous one is still inside its region shares that region rather
@@ -117,6 +142,17 @@ public class GCKeeper : IDisposable
                 if (_region.TryAddLease()) return new SharedRegionLease(_region, region);
                 if (_logger.IsDebug) _logger.Debug("No-GC region entry skipped: previous entry or region is still active.");
                 return region;
+            }
+            if (_prearmed)
+            {
+                // bench(gcprof-prearm): the region entered in idle covers this payload; it ends as if this payload had entered it.
+                _prearmed = false;
+                if (_runtime.IsActive && region.Adopt())
+                {
+                    _region = region;
+                    GcProf.MarkAdopted();
+                    return region;
+                }
             }
             _region = region;
             _pendingEntries++;
@@ -174,6 +210,17 @@ public class GCKeeper : IDisposable
             }
         }
 
+        /// <summary>bench(gcprof-prearm): takes over a region the keeper entered before this payload arrived.</summary>
+        public bool Adopt()
+        {
+            lock (_stateLock)
+            {
+                if (_released) return false;
+                _active = true;
+                return true;
+            }
+        }
+
         public void Execute()
         {
             try
@@ -204,7 +251,9 @@ public class GCKeeper : IDisposable
                 lock (keeper._runtimeLock)
                 {
                     profLocked = System.Diagnostics.Stopwatch.GetTimestamp();
-                    started = keeper._runtime.TryStart(_defaultSize, _lohSize);
+                    started = GcProf.SmallBudget
+                        ? keeper._runtime.TryStart(96.MB + 32.MB, 32.MB)
+                        : keeper._runtime.TryStart(_defaultSize, _lohSize);
                 }
                 GcProf.OnRegionEntry(prof, profStart, profLocked, GcProf.Take(), started);
                 if (!started && keeper._logger.IsDebug) keeper._logger.Debug("Runtime declined no-GC region entry.");
@@ -344,6 +393,28 @@ public class GCKeeper : IDisposable
         finally
         {
             _runtimeLock.Exit();
+        }
+    }
+
+    /// <summary>bench(gcprof-prearm): enters the next payload's region now, in idle, so its suspension is off the request path.</summary>
+    /// <remarks>Held under the keeper's lock: a payload arriving meanwhile waits for it and then adopts the region.</remarks>
+    private void PrearmRegion()
+    {
+        if (!_gcStrategy.CanStartNoGCRegion()) return;
+        lock (_lock)
+        {
+            if (_disposed || _region is not null || _prearmed || _runtime.IsActive) return;
+            lock (_runtimeLock)
+            {
+                try
+                {
+                    _prearmed = _runtime.TryStart(_defaultSize, _lohSize) && _runtime.IsActive;
+                }
+                catch (Exception e) when (e is ArgumentOutOfRangeException or InvalidOperationException)
+                {
+                    if (_logger.IsDebug) _logger.Debug($"No-GC region pre-arm failed: {e.Message}");
+                }
+            }
         }
     }
 
@@ -499,6 +570,9 @@ public class GCKeeper : IDisposable
                         // Only now: a payload can cancel the idle wait above, and the retry may run under another decision.
                         LogDecommitDecision(decommitCheck);
                     }
+                    // bench(gcprof-recommit): commit the next payload's budget in idle after every post-block collection.
+                    else if (collected && GcProf.RecommitAlways) RecommitAfterDecommit(pendingGcCts);
+                    if (collected && GcProf.Prearm) PrearmRegion();
                 }
             }
             finally

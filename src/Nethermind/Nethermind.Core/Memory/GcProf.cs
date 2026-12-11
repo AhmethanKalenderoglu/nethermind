@@ -118,6 +118,19 @@ public static partial class GcProf
     private const byte RestartBegin = 5;
     private const byte RestartEnd = 6;
 
+    /// <summary>The keeper variant under test, from <c>GCPROF_MODE</c> or the bench branch's default.</summary>
+    /// <remarks>on: unchanged; skip: no region entry, post-block collection kept; prearm: region entered in idle after
+    /// the post-block collection and adopted by the next payload; recommit: enter and end a region after every post-block
+    /// collection; small: a 128 MB budget (96 MB SOH + 32 MB LOH) instead of 576 MB.</remarks>
+    public static readonly string Mode = Environment.GetEnvironmentVariable("GCPROF_MODE") is { Length: > 0 } mode ? mode : DefaultMode;
+    private const string DefaultMode = "on";
+    public static readonly bool SkipEntry = IsMode("skip");
+    public static readonly bool Prearm = IsMode("prearm");
+    public static readonly bool RecommitAlways = IsMode("recommit");
+    public static readonly bool SmallBudget = IsMode("small");
+
+    private static bool IsMode(string name) => string.Equals(Mode, name, StringComparison.Ordinal);
+
     public static Payload? Current => _current;
 
     public static bool ListenerActive => _listener is not null;
@@ -137,7 +150,7 @@ public static partial class GcProf
         }
 
         StringBuilder sb = new("GCPROF init");
-        sb.Append(CultureInfo.InvariantCulture, $" freq={Stopwatch.Frequency} linux={IsLinux} server={GCSettings.IsServerGC} latency={GCSettings.LatencyMode} cpus={Environment.ProcessorCount} listener={ListenerActive}");
+        sb.Append(CultureInfo.InvariantCulture, $" mode={Mode} freq={Stopwatch.Frequency} linux={IsLinux} server={GCSettings.IsServerGC} latency={GCSettings.LatencyMode} cpus={Environment.ProcessorCount} listener={ListenerActive}");
         foreach (KeyValuePair<string, object> kv in GC.GetConfigurationVariables())
         {
             sb.Append(CultureInfo.InvariantCulture, $" {kv.Key}={kv.Value}");
@@ -203,6 +216,20 @@ public static partial class GcProf
         p.EntryEnd = end;
         p.EntryResult = started ? 1 : 0;
         p.EntryThread = Environment.CurrentManagedThreadId;
+    }
+
+    /// <summary>Marks the current payload as running in a region entered before it arrived (prearm).</summary>
+    public static void MarkAdopted()
+    {
+        Payload? p = _current;
+        if (p is not null) p.EntryResult = 2;
+    }
+
+    /// <summary>Marks the current payload as eligible but sent no region entry (skip).</summary>
+    public static void MarkSkipped()
+    {
+        Payload? p = _current;
+        if (p is not null) p.EntryResult = 3;
     }
 
     public static void OnProcessingStart()
