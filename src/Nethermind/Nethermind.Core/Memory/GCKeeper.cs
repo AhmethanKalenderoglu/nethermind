@@ -543,6 +543,7 @@ public class GCKeeper : IDisposable
                     }
 
                     // Claim only after all cancellable waits; never hold the gate during runtime collection.
+                    bool prearmOnly = false;
                     lock (_lock)
                     {
                         if (pendingGcCts.IsCancellationRequested || _runtime.IsActive) return;
@@ -551,14 +552,24 @@ public class GCKeeper : IDisposable
                             long timeStamp = Environment.TickCount64;
                             if (_lastGcTimeMs is long lastGcTimeMs && timeStamp - lastGcTimeMs <= MinMsBetweenCollections)
                             {
-                                return;
+                                // bench(gcprof-prearm): a throttled collection still pre-arms the next payload's region.
+                                if (!GcProf.Prearm) return;
+                                prearmOnly = true;
                             }
-
-                            _lastGcTimeMs = timeStamp;
+                            else
+                            {
+                                _lastGcTimeMs = timeStamp;
+                            }
                         }
 
                         // A decommit stays cancellable through its collection: the next payload still calls off the re-commit.
                         if (!decommit && ReferenceEquals(_pendingGcCts, pendingGcCts)) _pendingGcCts = null;
+                    }
+
+                    if (prearmOnly)
+                    {
+                        PrearmRegion();
+                        return;
                     }
 
                     if (_logger.IsDebug) _logger.Debug($"Forcing GC collection of gen {generation}, compacting {compacting}");
