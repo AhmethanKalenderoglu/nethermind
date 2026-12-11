@@ -520,6 +520,7 @@ public class Startup : IStartup
     internal async Task ProcessJsonRpcRequestCoreAsync(HttpContext ctx, JsonRpcUrl jsonRpcUrl)
     {
         long startTime = _jsonRpcLocalStats.IsEnabled ? Stopwatch.GetTimestamp() : 0;
+        if (jsonRpcUrl.IsAuthenticated) Nethermind.Core.Memory.GcProf.OnEngineRequestStart();
 
         if (_jsonRpcProcessor.ProcessExit.IsCancellationRequested)
         {
@@ -594,6 +595,7 @@ public class Startup : IStartup
             try
             {
                 await collectedBody.ReadAsync(ctx, contentLength, effectiveMaxRequestBodySize, ctx.RequestAborted);
+                if (jsonRpcUrl.IsAuthenticated) Nethermind.Core.Memory.GcProf.OnEngineBodyRead();
             }
             catch (Exception e) when (isDecompressed &&
                                       (e is InvalidDataException ||
@@ -665,6 +667,7 @@ public class Startup : IStartup
                 {
                     await responseSink.CompleteAsync(ctx.RequestAborted);
                 }
+                if (jsonRpcUrl.IsAuthenticated) Nethermind.Core.Memory.GcProf.OnEngineRequestCompleted();
 
                 Interlocked.Add(ref Metrics.JsonRpcBytesReceivedHttp, collectedBody.BytesRead);
             }

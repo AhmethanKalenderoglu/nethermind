@@ -879,9 +879,11 @@ public sealed class BlockchainProcessor : IBlockchainProcessor, IBlockProcessing
 
         using ProcessingBranch processingBranch = PrepareBranchToProcess(suggestedBlock, options, token);
 
+        Nethermind.Core.Memory.GcProf.OnProcessingStart();
         _stopwatch.Restart();
         Block[]? processedBlocks = ProcessBranch(processingBranch, options, tracer, token, out error);
         _stopwatch.Stop();
+        Nethermind.Core.Memory.GcProf.OnProcessingEnd();
         if (processedBlocks is null)
         {
             return null;

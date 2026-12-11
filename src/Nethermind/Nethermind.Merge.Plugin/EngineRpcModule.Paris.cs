@@ -85,17 +85,20 @@ public partial class EngineRpcModule : IEngineRpcModule
         try
         {
             await _processingQueue.WaitForExecutedCopyAsync(blockHash, NoGCRegionCommitBound);
+            GcProf.MarkCommitDone();
         }
         finally
         {
             region.Dispose();
+            GcProf.MarkDisposed();
         }
     }
 
     protected async Task<ResultWrapper<PayloadStatusV1>> NewPayload(IExecutionPayloadParams executionPayloadParams, int version)
     {
-        _engineRequestsTracker.OnNewPayloadCalled();
         ExecutionPayload executionPayload = executionPayloadParams.ExecutionPayload;
+        GcProf.OnNewPayload(executionPayload.BlockNumber, executionPayload.GasUsed, executionPayload.Transactions?.Length ?? 0);
+        _engineRequestsTracker.OnNewPayloadCalled();
         executionPayload.ExecutionRequests = executionPayloadParams.ExecutionRequests;
         executionPayload.InclusionListTransactions = executionPayloadParams.InclusionListTransactions;
 
@@ -151,12 +154,14 @@ public partial class EngineRpcModule : IEngineRpcModule
                     ValidateParams(preparation, () => handler!.StartSenderRecovery(executionPayload, preparation.SenderRecoveryToken)) is { } rejected)
                     return rejected;
                 startTime = Stopwatch.GetTimestamp();
+                GcProf.MarkRegionQueued();
                 IDisposable? region = _gcKeeper.TryStartNoGCRegion();
                 try
                 {
                     ResultWrapper<PayloadStatusV1> result = preparation is null
                         ? await _newPayloadV1Handler.HandleAsync(executionPayload)
                         : await handler!.HandleAsync(executionPayload, preparation);
+                    GcProf.MarkHandled();
                     // The answer is out before the block is committed; the region stays for the commit's allocations
                     // and ends when the block leaves the queue, on the thread that sees it leave.
                     _ = EndNoGCRegionAfterCommitAsync(region, executionPayload.BlockHash);

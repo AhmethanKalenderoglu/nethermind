@@ -219,12 +219,16 @@ public sealed class GCScheduler
         {
             GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
         }
+        GcProf.Snap profStart = GcProf.Take();
         System.GC.Collect(generation, mode, blocking: blocking, compacting: compacting);
+        long profCollected = Stopwatch.GetTimestamp();
         if (trimNativeMemory)
         {
             // Also trim native memory used by Db
             _mallocHelper.MallocTrim((uint)1.MiB);
         }
+        GcProf.OnCollectTimes(profStart.Ts, profCollected, Stopwatch.GetTimestamp());
+        GcProf.OnForcedCollection(profStart, GcProf.Take(), generation, mode, blocking, compacting, trimNativeMemory);
         // Indicate that GC has finished
         MarkGCResumed();
 

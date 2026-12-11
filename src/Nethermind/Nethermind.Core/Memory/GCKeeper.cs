@@ -48,6 +48,7 @@ public class GCKeeper : IDisposable
         _delay = delay ?? TaskExtensions.DelaySafe;
         // One outstanding entry bounds pool usage without a dedicated thread for each keeper.
         _queue = queue ?? (static item => ThreadPool.UnsafeQueueUserWorkItem(item, preferLocal: false));
+        GcProf.Init();
     }
 
     public void Dispose()
@@ -196,11 +197,16 @@ public class GCKeeper : IDisposable
             bool started = false;
             try
             {
+                GcProf.Payload? prof = GcProf.Current;
+                GcProf.Snap profStart = GcProf.Take();
+                long profLocked;
                 // Waits for a re-commit after decommit to end its region (see RecommitAfterDecommit).
                 lock (keeper._runtimeLock)
                 {
+                    profLocked = System.Diagnostics.Stopwatch.GetTimestamp();
                     started = keeper._runtime.TryStart(_defaultSize, _lohSize);
                 }
+                GcProf.OnRegionEntry(prof, profStart, profLocked, GcProf.Take(), started);
                 if (!started && keeper._logger.IsDebug) keeper._logger.Debug("Runtime declined no-GC region entry.");
             }
             catch (Exception e) when (e is ArgumentOutOfRangeException or InvalidOperationException)
@@ -261,7 +267,9 @@ public class GCKeeper : IDisposable
             {
                 if (keeper._runtime.IsActive)
                 {
+                    long profEnd = System.Diagnostics.Stopwatch.GetTimestamp();
                     keeper._runtime.End();
+                    GcProf.OnRegionEnd(profEnd, System.Diagnostics.Stopwatch.GetTimestamp());
                 }
             }
             catch (InvalidOperationException e)
